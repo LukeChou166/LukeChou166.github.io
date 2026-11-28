@@ -81,7 +81,7 @@ function buildEndpoints(path: string): string[] {
  * （说明端点可达，响应是真实结果）。PUT 幂等（固定 sha），
  * 重复成功只是同一提交。
  */
-async function fetchFromEndpoints(
+export async function fetchFromEndpoints(
   path: string,
   init: RequestInit
 ): Promise<Response> {
