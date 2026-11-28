@@ -55,27 +55,139 @@ export function apiUrl(path: string): string {
   return `${getAPIBase()}${path}`;
 }
 
+/* ---------------- 多端点回退链（2026-11-28：应对 api.github.com 直连阻断） ---------------- */
+
 /**
- * 网络请求重试：仅对 fetch 抛异常（连接失败/被重置）重试，HTTP 状态错误
- * 不重试。PUT 幂等（固定 sha），重复成功只是同一提交。应对间歇性网络阻断。
+ * 公共只读 CORS 代理回退（仅用于公开仓库的无凭据 GET）。
+ * 请求经这些代理时绝不携带 Authorization 头，token 不经过第三方。
  */
-export async function fetchWithRetry(
-  url: string,
+const PUBLIC_READ_PROXIES: ((url: string) => string)[] = [
+  url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
+  url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+];
+
+export type EndpointKind = "custom" | "official" | "public-proxy";
+
+const ENDPOINT_LABELS: Record<EndpointKind, string> = {
+  custom: "自定义反代",
+  official: "官方 api.github.com",
+  "public-proxy": "公共只读代理",
+};
+
+interface EndpointPlan {
+  url: string;
+  kind: EndpointKind;
+  /** 是否携带凭据头；公共只读代理永远 false */
+  withAuth: boolean;
+}
+
+/**
+ * 生成候选端点链（按优先级）：
+ * - 自定义反代（若已配置）
+ * - 官方直连
+ * - 公共只读代理（仅 allowPublicProxy 时，如公开仓库的 GET 读取）
+ */
+export function buildEndpoints(
+  path: string,
+  allowPublicProxy: boolean
+): EndpointPlan[] {
+  const official = `${DEFAULT_API_BASE}${path}`;
+  const custom = getAPIBase();
+  const plans: EndpointPlan[] = [];
+  if (custom !== DEFAULT_API_BASE) {
+    plans.push({ url: `${custom}${path}`, kind: "custom", withAuth: true });
+  }
+  plans.push({ url: official, kind: "official", withAuth: true });
+  if (allowPublicProxy) {
+    for (const wrap of PUBLIC_READ_PROXIES) {
+      plans.push({
+        url: wrap(official),
+        kind: "public-proxy",
+        withAuth: false,
+      });
+    }
+  }
+  return plans;
+}
+
+/** 单次请求超时：直连被阻断（丢包/重置）时避免长时间挂起 */
+const ATTEMPT_TIMEOUT_MS = 10000;
+
+/**
+ * 按候选端点链依次请求：单个端点内网络异常重试 1 次（延迟 800ms），
+ * 整条链全部失败才抛最后异常。HTTP 状态错误不重试、不换端点
+ * （说明端点本身可达，响应是真实结果）。
+ */
+export async function fetchFromEndpoints(
+  path: string,
   init: RequestInit,
-  retries = 2
-): Promise<Response> {
+  allowPublicProxy: boolean
+): Promise<{ res: Response; kind: EndpointKind }> {
   let lastErr: unknown;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return await fetch(url, init);
-    } catch (err) {
-      lastErr = err;
-      if (attempt < retries) {
-        await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)));
+  for (const plan of buildEndpoints(path, allowPublicProxy)) {
+    // 公共只读代理不携带任何自定义头（避免凭据泄漏 + 免预检请求）
+    const headers = plan.withAuth ? init.headers : undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(plan.url, {
+          ...init,
+          headers,
+          signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+        });
+        return { res, kind: plan.kind };
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise(resolve => setTimeout(resolve, 800));
+        }
       }
     }
   }
   throw lastErr;
+}
+
+function probeLabel(plan: EndpointPlan): string {
+  return ENDPOINT_LABELS[plan.kind];
+}
+
+async function probeOne(plan: EndpointPlan, suffix: string): Promise<string> {
+  try {
+    const res = await fetch(plan.url, {
+      signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+    });
+    return `${probeLabel(plan)}：${res.ok ? "✓ 可达" : `✗ HTTP ${res.status}`}${suffix}`;
+  } catch {
+    return `${probeLabel(plan)}：✗ 网络不通${suffix}`;
+  }
+}
+
+/**
+ * 连通性自检（登录对话框「测试网络」按钮）：
+ * - 匿名 GET /zen 逐端点探测（不携带凭据，公共代理也可安全测试）；
+ * - 若输入了凭据，再对携带凭据的端点（自定义反代/官方）测 GET /user，
+ *   同时验证凭据本身（token 绝不发往公共代理）。
+ */
+export async function probeEndpoints(token: string): Promise<string[]> {
+  const lines: string[] = [];
+  for (const plan of buildEndpoints("/zen", true)) {
+    lines.push(await probeOne(plan, "（匿名连通性）"));
+  }
+  if (token) {
+    for (const plan of buildEndpoints("/user", false)) {
+      try {
+        const res = await fetch(plan.url, {
+          headers: authHeaders(token),
+          signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+        });
+        lines.push(
+          `${probeLabel(plan)} + 凭据校验：${res.ok ? "✓ 通过" : `✗ HTTP ${res.status}`}`
+        );
+      } catch {
+        lines.push(`${probeLabel(plan)} + 凭据校验：✗ 网络不通`);
+      }
+    }
+  }
+  return lines;
 }
 
 /** 平台接口通用请求头（contracts/github-contents-api.md） */
@@ -95,11 +207,15 @@ export type VerifyResult =
 export async function verifyToken(token: string): Promise<VerifyResult> {
   let res: Response;
   try {
-    res = await fetchWithRetry(apiUrl("/user"), {
-      headers: authHeaders(token),
-    });
+    res = (
+      await fetchFromEndpoints("/user", { headers: authHeaders(token) }, false)
+    ).res;
   } catch {
-    return { ok: false, reason: "网络异常，身份校验失败，请重试" };
+    return {
+      ok: false,
+      reason:
+        "网络异常，身份校验失败：凭据校验必须直达 api.github.com 或自建反代，可在登录对话框「API 地址」填入自建反代地址",
+    };
   }
   if (res.status === 401) {
     return { ok: false, reason: "凭据无效或已过期" };

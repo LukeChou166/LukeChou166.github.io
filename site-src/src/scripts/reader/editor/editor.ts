@@ -10,6 +10,7 @@ import {
   clearSession,
   getAPIBase,
   getSession,
+  probeEndpoints,
   restoreSession,
   saveAPIBase,
   saveSession,
@@ -75,7 +76,10 @@ function renderLoginEntry(): void {
         <label for="reader-owner-apibase">API 地址（可选，留空 = 官方；直连不稳定时可填自建反代）</label>
         <input type="text" id="reader-owner-apibase" placeholder="https://api.github.com" autocomplete="off">
         <p class="reader-owner-msg" id="reader-owner-msg" aria-live="polite"></p>
-        <button type="button" id="reader-owner-verify" class="reader-btn reader-btn-primary">确认身份</button>
+        <span class="reader-owner-dialog-btns">
+          <button type="button" id="reader-owner-verify" class="reader-btn reader-btn-primary">确认身份</button>
+          <button type="button" id="reader-owner-probe" class="reader-btn">测试网络</button>
+        </span>
       </div>`;
     document.body.appendChild(entry);
     entry
@@ -87,6 +91,9 @@ function renderLoginEntry(): void {
     entry
       .querySelector("#reader-owner-verify")
       ?.addEventListener("click", () => void doVerify());
+    entry
+      .querySelector("#reader-owner-probe")
+      ?.addEventListener("click", () => void doProbe());
   }
   updateLoginVisibility();
 }
@@ -156,6 +163,28 @@ async function doVerify(): Promise<void> {
   if (dialog) dialog.hidden = true;
   updateLoginVisibility();
   hooks?.refreshChrome();
+}
+
+/** 连通性自检：逐端点探测并展示结果，定位「登录/编辑失败」卡在网络还是凭据 */
+async function doProbe(): Promise<void> {
+  const input = document.getElementById(
+    "reader-owner-token"
+  ) as HTMLInputElement | null;
+  const apiBaseInput = document.getElementById(
+    "reader-owner-apibase"
+  ) as HTMLInputElement | null;
+  const msg = document.getElementById("reader-owner-msg");
+  const btn = document.getElementById(
+    "reader-owner-probe"
+  ) as HTMLButtonElement | null;
+  if (!msg || !btn) return;
+  // 探测时先按输入框当前值保存 API 地址，保证探测的是即将生效的端点链
+  saveAPIBase(apiBaseInput?.value ?? "");
+  btn.disabled = true;
+  msg.textContent = "探测中…（每个端点最多 10 秒）";
+  const lines = await probeEndpoints(input?.value.trim() ?? "");
+  btn.disabled = false;
+  msg.innerHTML = lines.map(line => `${escapeHtml(line)}<br>`).join("");
 }
 
 async function signOutOwner(): Promise<void> {
@@ -233,8 +262,13 @@ export async function startEditing(target: EditTarget): Promise<void> {
   content.innerHTML = `<p class="reader-status">加载编辑器：<code>${escapeHtml(path)}</code> …</p>`;
   const metaRes = await fetchRemoteMeta(path, session.token);
   if (!metaRes.ok) {
+    // 网络层失败与凭据/权限失败分开提示，避免误导排查方向
+    const guide = metaRes.network
+      ? `<p class="reader-status-sub">读取通道修复方法：<a href="https://github.com/LukeChou166/LukeChou166.github.io/blob/master/doc/proxy/github-api-worker/README.md" target="_blank" rel="noopener">Cloudflare Worker 反代部署指南（约 5 分钟）↗</a>，部署后把地址填入登录对话框「API 地址」。</p>`
+      : "";
     content.innerHTML = `
       <p class="reader-status reader-error">无法获取远端文件信息：${escapeHtml(metaRes.message)}</p>
+      ${guide}
       <p class="reader-status-sub">请检查访问凭据的仓库范围与权限（细粒度 PAT 需勾选本仓库 + Contents: Read and write），或稍后重试。</p>`;
     return;
   }

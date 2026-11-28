@@ -5,7 +5,11 @@
  * - 每次尝试写 localStorage["reader:edit-log"] 环形日志（FR-012，不含凭据）
  */
 import type { ChangeKind, ChangeRecord, Draft } from "../types";
-import { EDITOR_CONFIG, apiUrl, authHeaders, fetchWithRetry } from "./auth";
+import {
+  EDITOR_CONFIG,
+  authHeaders,
+  fetchFromEndpoints,
+} from "./auth";
 
 const LOG_KEY = "reader:edit-log";
 const LOG_LIMIT = 50;
@@ -49,12 +53,14 @@ function toBase64Utf8(text: string): string {
 
 export type FetchMetaResult =
   | { ok: true; meta: RemoteMeta }
-  | { ok: false; message: string };
+  | { ok: false; message: string; network?: boolean };
 
 /**
  * 读取远端文件元数据（进入编辑态时调用）。
  * 200 → sha + 内容；404 → 新建（sha=null，content=""）；
  * 其他失败 → ok:false（message 含状态码与可读提示，不再静默吞掉）。
+ * 读通道走多端点回退链：仓库为公开仓库，直连被阻断时自动切换
+ * 公共只读代理（匿名，不携带凭据），通常无需自建反代即可打开编辑器。
  */
 export async function fetchRemoteMeta(
   path: string,
@@ -63,17 +69,17 @@ export async function fetchRemoteMeta(
   if (!isWritablePath(path)) {
     return { ok: false, message: "路径必须位于 book/ 目录下" };
   }
-  const url = apiUrl(
-    `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(path)}?ref=${EDITOR_CONFIG.branch}`
-  );
+  const apiPath = `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(path)}?ref=${EDITOR_CONFIG.branch}`;
   let res: Response;
   try {
-    res = await fetchWithRetry(url, { headers: authHeaders(token) });
+    res = (await fetchFromEndpoints(apiPath, { headers: authHeaders(token) }, true))
+      .res;
   } catch {
     return {
       ok: false,
+      network: true,
       message:
-        "网络请求失败（已自动重试仍不通）：本网络到 api.github.com 直连不稳定，可在登录对话框填入自建反代地址",
+        "网络请求失败（官方直连与公共只读代理均不通）：本网络对 api.github.com 被持续阻断，需部署自建反代",
     };
   }
   if (res.status === 404) {
@@ -164,18 +170,19 @@ export async function saveFile(
 
   let res: Response;
   try {
-    res = await fetchWithRetry(
-      apiUrl(
-        `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(draft.path)}`
-      ),
-      { method: "PUT", headers: authHeaders(token), body: JSON.stringify(body) }
-    );
+    res = (
+      await fetchFromEndpoints(
+        `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(draft.path)}`,
+        { method: "PUT", headers: authHeaders(token), body: JSON.stringify(body) },
+        false
+      )
+    ).res;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     logAttempt(draft, kind, "failed", `网络请求失败：${detail}`);
     return {
       result: "failed",
-      message: `网络请求失败（已自动重试仍不通）：${detail}`,
+      message: `网络请求失败（已自动重试仍不通）：${detail}。保存必须携带凭据直达 api.github.com 或自建反代（公共代理不适用，凭据不经第三方），请按 doc/proxy/github-api-worker 指南部署后填入「API 地址」`,
       kind,
     };
   }
