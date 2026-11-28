@@ -96,7 +96,7 @@ function edgeProxyUrl(path: string, token: string, asPut: boolean): string {
  */
 export async function warmEdgeProxy(): Promise<boolean> {
   try {
-    await fetch(edgeProxyUrl("/"), {
+    await fetch(edgeProxyUrl("/", "", false), {
       mode: "no-cors",
       credentials: "include",
       signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
