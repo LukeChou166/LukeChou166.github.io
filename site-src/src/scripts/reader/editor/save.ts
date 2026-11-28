@@ -221,6 +221,11 @@ export async function saveFile(
   } catch {
     /* 保留状态码原因 */
   }
+  if (res.status === 403) {
+    // 403 最常见原因：PAT 缺写权限（细粒度 PAT 需勾选本仓库 + Contents: Read and write）
+    reason +=
+      "。写权限不足：细粒度 PAT 需在 GitHub 设置里勾选本仓库 LukeChou166.github.io 的「Contents: Read and write」；经典 PAT 需勾选 repo 权限";
+  }
   logAttempt(draft, kind, "failed", reason, undefined);
   return {
     result: "failed",
