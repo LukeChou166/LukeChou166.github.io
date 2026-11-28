@@ -59,8 +59,7 @@ export type FetchMetaResult =
  * 读取远端文件元数据（进入编辑态时调用）。
  * 200 → sha + 内容；404 → 新建（sha=null，content=""）；
  * 其他失败 → ok:false（message 含状态码与可读提示，不再静默吞掉）。
- * 读通道走多端点回退链：仓库为公开仓库，直连被阻断时自动切换
- * 公共只读代理（匿名，不携带凭据），通常无需自建反代即可打开编辑器。
+ * 读通道走多端点链：自定义反代（若配置）→ 官方直连，各带自动重试。
  */
 export async function fetchRemoteMeta(
   path: string,
@@ -72,14 +71,13 @@ export async function fetchRemoteMeta(
   const apiPath = `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(path)}?ref=${EDITOR_CONFIG.branch}`;
   let res: Response;
   try {
-    res = (await fetchFromEndpoints(apiPath, { headers: authHeaders(token) }, true))
-      .res;
+    res = await fetchFromEndpoints(apiPath, { headers: authHeaders(token) });
   } catch {
     return {
       ok: false,
       network: true,
       message:
-        "网络请求失败（官方直连与公共只读代理均不通）：本网络对 api.github.com 被持续阻断，需部署自建反代",
+        "网络请求失败（已自动重试仍不通）：本网络到 api.github.com 直连不稳定，可在登录对话框「API 地址」填入自建反代地址",
     };
   }
   if (res.status === 404) {
@@ -170,13 +168,10 @@ export async function saveFile(
 
   let res: Response;
   try {
-    res = (
-      await fetchFromEndpoints(
-        `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(draft.path)}`,
-        { method: "PUT", headers: authHeaders(token), body: JSON.stringify(body) },
-        false
-      )
-    ).res;
+    res = await fetchFromEndpoints(
+      `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(draft.path)}`,
+      { method: "PUT", headers: authHeaders(token), body: JSON.stringify(body) }
+    );
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     logAttempt(draft, kind, "failed", `网络请求失败：${detail}`);
