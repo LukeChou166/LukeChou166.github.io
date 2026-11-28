@@ -60,10 +60,14 @@ export function apiUrl(path: string): string {
 /**
  * 公共只读 CORS 代理回退（仅用于公开仓库的无凭据 GET）。
  * 请求经这些代理时绝不携带 Authorization 头，token 不经过第三方。
+ * 候选次序（2026-11-28 实测）：
+ * - cors.lol 最快最稳（0.8s）；allorigins 可用但偏慢（7s+）；
+ * - codetabs 偶发 522/超时；corsproxy.io 已要求 API key（401）故弃用。
  */
 const PUBLIC_READ_PROXIES: ((url: string) => string)[] = [
-  url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
+  url => `https://api.cors.lol/?url=${encodeURIComponent(url)}`,
   url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+  url => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
 ];
 
 export type EndpointKind = "custom" | "official" | "public-proxy";
@@ -115,8 +119,10 @@ const ATTEMPT_TIMEOUT_MS = 10000;
 
 /**
  * 按候选端点链依次请求：单个端点内网络异常重试 1 次（延迟 800ms），
- * 整条链全部失败才抛最后异常。HTTP 状态错误不重试、不换端点
- * （说明端点本身可达，响应是真实结果）。
+ * 整条链全部失败才抛最后异常。
+ * - HTTP 状态错误不重试、不换端点（端点可达，响应是真实结果）；
+ * - 例外：公共代理返回 401/403/429/5xx 视为代理自身拒绝（如 corsproxy
+ *   要求 key）而非 GitHub 的真实答复，换下一个候选继续。
  */
 export async function fetchFromEndpoints(
   path: string,
@@ -134,6 +140,11 @@ export async function fetchFromEndpoints(
           headers,
           signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
         });
+        if (plan.kind === "public-proxy" && !res.ok && res.status !== 404) {
+          // 代理自身拒绝/限流，不是 GitHub 的答复 → 换下一个候选
+          lastErr = new Error(`public proxy HTTP ${res.status}`);
+          break;
+        }
         return { res, kind: plan.kind };
       } catch (err) {
         lastErr = err;
