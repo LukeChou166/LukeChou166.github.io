@@ -68,7 +68,8 @@ export async function fetchRemoteMeta(
   if (!isWritablePath(path)) {
     return { ok: false, message: "路径必须位于 book/ 目录下" };
   }
-  const apiPath = `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(path)}?ref=${EDITOR_CONFIG.branch}`;
+  // Contents API 路径必须是 owner/repo 两段（仓库改名事故后遗留的回归点）
+  const apiPath = `/repos/${EDITOR_CONFIG.owner}/${EDITOR_CONFIG.repo}/contents/${encodePath(path)}?ref=${EDITOR_CONFIG.branch}`;
   let res: Response;
   try {
     res = await fetchFromEndpoints(apiPath, { headers: authHeaders(token) });
@@ -169,7 +170,7 @@ export async function saveFile(
   let res: Response;
   try {
     res = await fetchFromEndpoints(
-      `/repos/${EDITOR_CONFIG.repo}/contents/${encodePath(draft.path)}`,
+      `/repos/${EDITOR_CONFIG.owner}/${EDITOR_CONFIG.repo}/contents/${encodePath(draft.path)}`,
       { method: "PUT", headers: authHeaders(token), body: JSON.stringify(body) }
     );
   } catch (err) {
