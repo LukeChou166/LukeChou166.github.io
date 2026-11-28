@@ -4,7 +4,7 @@
 > **作者**: Xingyao Wang, Boxuan Li, Yufan Song, Frank F. Xu, Xiangru Tang, Mingchen Zhuge, Jiayi Pan, Yueqi Song, Bowen Li, Jaskirat Singh 等 23 人（UIUC / CMU / Yale / UC Berkeley / 阿里巴巴 / All Hands AI 等）  
 > **日期/arXiv**: arXiv:2407.16741v3 [cs.SE]，2025-04-18（v1 发布于 2024-07）  
 > **链接**: <https://arxiv.org/abs/2407.16741> ｜ 代码: <https://github.com/All-Hands-AI/OpenHands>  
-> **译者说明**: 本文为完整全文翻译（正文逐段全译；附录 H/I/J/K 为代码清单与提示词，以「要点提炼」方式呈现；带 *（译者注）* 标记的段落为译者补充说明，非原文内容）。
+> **译者说明**: 本文为完整全文翻译（正文逐段全译；附录 H/I/J/K 为代码清单与提示词，以「要点提炼」方式呈现；带 *（译者注）* 标记的段落为译者补充说明，非原文内容）。 【保持设置】
 
 ---
 
