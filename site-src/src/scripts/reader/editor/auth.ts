@@ -69,13 +69,23 @@ export function apiUrl(path: string): string {
  */
 const EDGE_PROXY = {
   base: "https://gh-api-proxy-a4kuaxhv.edgeone.cool",
-  authQuery: "eo_token=86875e74bce4f5dc20c378c4773d48c4&eo_time=1795839353",
+  authQuery: "eo_token=7d15dd096b50f8482bb68c6ad889a0fc&eo_time=1795840530",
 };
 
-/** 拼接 EdgeOne 反代 URL：路径里带 query（如 ?ref=master）时用 & 追加网关参数 */
-function edgeProxyUrl(path: string): string {
+/**
+ * 拼接 EdgeOne 反代 URL：
+ * - 恒定追加网关参数（eo_token/eo_time，换 Cookie 与直通放行）；
+ * - gh_token：经 query 注入为上游 Authorization 头——因为 EdgeOne 网关
+ *   下带自定义头的请求无法完成 CORS 预检（预检不携带 Cookie），只能走
+ *   「无自定义头的简单请求」；
+ * - asPut：浏览器 PUT 必触发预检，故写请求经 POST + _method=PUT 转换。
+ */
+function edgeProxyUrl(path: string, token: string, asPut: boolean): string {
+  const params = new URLSearchParams(EDGE_PROXY.authQuery);
+  if (token) params.set("gh_token", token);
+  if (asPut) params.set("_method", "PUT");
   const sep = path.includes("?") ? "&" : "?";
-  return `${EDGE_PROXY.base}${path}${sep}${EDGE_PROXY.authQuery}`;
+  return `${EDGE_PROXY.base}${path}${sep}${params.toString()}`;
 }
 
 /**
@@ -129,13 +139,14 @@ interface EndpointPlan {
 /**
  * 生成候选端点链（按优先级）：
  * - 自定义反代（若已配置）
- * - 自有 EdgeOne 反代（国内可达，读/写/预检均支持）
+ * - 自有 EdgeOne 反代（国内可达；token 经 query 注入，全部为无预检简单请求）
  * - 官方直连
  * - 公共只读代理（仅 allowPublicProxy 时，如公开仓库的 GET 读取）
  */
 export function buildEndpoints(
   path: string,
-  allowPublicProxy: boolean
+  allowPublicProxy: boolean,
+  token: string
 ): EndpointPlan[] {
   const official = `${DEFAULT_API_BASE}${path}`;
   const custom = getAPIBase();
@@ -143,7 +154,11 @@ export function buildEndpoints(
   if (custom !== DEFAULT_API_BASE) {
     plans.push({ url: `${custom}${path}`, kind: "custom", withAuth: true });
   }
-  plans.push({ url: edgeProxyUrl(path), kind: "edge-proxy", withAuth: true });
+  plans.push({
+    url: edgeProxyUrl(path, token, false),
+    kind: "edge-proxy",
+    withAuth: false,
+  });
   plans.push({ url: official, kind: "official", withAuth: true });
   if (allowPublicProxy) {
     for (const wrap of PUBLIC_READ_PROXIES) {
@@ -165,28 +180,40 @@ const ATTEMPT_TIMEOUT_MS = 10000;
  * 整条链全部失败才抛最后异常。
  * - HTTP 状态错误不重试、不换端点（端点可达，响应是真实结果）；
  * - 例外：公共代理返回 401/403/429/5xx 视为代理自身拒绝（如 corsproxy
- *   要求 key）而非 GitHub 的真实答复，换下一个候选继续。
+ *   要求 key）而非 GitHub 的真实答复，换下一个候选继续；
+ * - EdgeOne 反代：全部走「无自定义头的简单请求」规避预检死锁
+ *   （网关 Cookie 不随预检发送，带 Authorization/PUT 必预检必失败），
+ *   写请求 PUT → POST + _method=PUT 由函数转换，token 经 query 注入。
  */
 export async function fetchFromEndpoints(
   path: string,
   init: RequestInit,
-  allowPublicProxy: boolean
+  allowPublicProxy: boolean,
+  token: string
 ): Promise<{ res: Response; kind: EndpointKind }> {
   let lastErr: unknown;
-  for (const plan of buildEndpoints(path, allowPublicProxy)) {
-    // 公共只读代理不携带任何自定义头（避免凭据泄漏 + 免预检请求）；
-    // EdgeOne 反代跨域携带网关 Cookie，必须 credentials: "include"
-    const headers = plan.withAuth ? init.headers : undefined;
-    const credentials: RequestCredentials =
-      plan.kind === "edge-proxy" ? "include" : "same-origin";
+  for (const plan of buildEndpoints(path, allowPublicProxy, token)) {
+    let url = plan.url;
+    let fetchInit: RequestInit = {
+      ...init,
+      headers: plan.withAuth ? init.headers : undefined,
+      credentials: plan.kind === "edge-proxy" ? "include" : "same-origin",
+      signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+    };
+    if (plan.kind === "edge-proxy") {
+      // 无预检改造：PUT 转 POST+_method=PUT，丢弃全部自定义头
+      const asPut = (init.method ?? "GET").toUpperCase() === "PUT";
+      url = edgeProxyUrl(path, token, asPut);
+      fetchInit = {
+        method: asPut ? "POST" : init.method,
+        body: init.body,
+        credentials: "include",
+        signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+      };
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await fetch(plan.url, {
-          ...init,
-          headers,
-          credentials,
-          signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
-        });
+        const res = await fetch(url, fetchInit);
         if (plan.kind === "public-proxy" && !res.ok && res.status !== 404) {
           // 代理自身拒绝/限流，不是 GitHub 的答复 → 换下一个候选
           lastErr = new Error(`public proxy HTTP ${res.status}`);
@@ -230,14 +257,19 @@ async function probeOne(plan: EndpointPlan, suffix: string): Promise<string> {
 export async function probeEndpoints(token: string): Promise<string[]> {
   const lines: string[] = [];
   await warmEdgeProxy();
-  for (const plan of buildEndpoints("/zen", true)) {
+  for (const plan of buildEndpoints("/zen", true, "")) {
     lines.push(await probeOne(plan, "（匿名连通性）"));
   }
   if (token) {
-    for (const plan of buildEndpoints("/user", false)) {
+    for (const plan of buildEndpoints("/user", false, token)) {
       try {
-        const res = await fetch(plan.url, {
-          headers: authHeaders(token),
+        // EdgeOne 端点经 query 注入 token（无预检），其余端点走 Authorization 头
+        const url =
+          plan.kind === "edge-proxy"
+            ? edgeProxyUrl("/user", token, false)
+            : plan.url;
+        const res = await fetch(url, {
+          headers: plan.kind === "edge-proxy" ? undefined : authHeaders(token),
           credentials: plan.kind === "edge-proxy" ? "include" : "same-origin",
           signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
         });
@@ -270,7 +302,12 @@ export async function verifyToken(token: string): Promise<VerifyResult> {
   let res: Response;
   try {
     res = (
-      await fetchFromEndpoints("/user", { headers: authHeaders(token) }, false)
+      await fetchFromEndpoints(
+        "/user",
+        { headers: authHeaders(token) },
+        false,
+        token
+      )
     ).res;
   } catch {
     return {
