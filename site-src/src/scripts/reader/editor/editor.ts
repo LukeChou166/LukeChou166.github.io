@@ -191,6 +191,7 @@ async function signOutOwner(): Promise<void> {
   if (hasDirtyDraft() && !window.confirm("有未保存的修改，确认放弃并退出登录？")) {
     return;
   }
+  editSeq++; // 使在途的编辑加载请求失效
   editing = null;
   clearSession();
   updateLoginVisibility();
@@ -245,6 +246,12 @@ export function notifyTocRendered(tocEl: HTMLElement): void {
 
 /* ---------------- 编辑态（US2, T009/T010） ---------------- */
 
+/**
+ * 编辑会话序号：请求链最长可达 20+ 秒（重试），期间用户可能再次点击
+ * 或离开。过期请求返回后 MUST NOT 渲染（否则会覆盖新的加载态/编辑态）。
+ */
+let editSeq = 0;
+
 function editTargetPath(bookId: string, target: EditTarget): string | null {
   if (target.kind === "summary") return `book/${bookId}/SUMMARY.md`;
   const chapterPath = hooks?.getCurrentChapterPath();
@@ -259,8 +266,10 @@ export async function startEditing(target: EditTarget): Promise<void> {
   const path = editTargetPath(bookId, target);
   if (!path) return;
 
+  const seq = ++editSeq;
   content.innerHTML = `<p class="reader-status">加载编辑器：<code>${escapeHtml(path)}</code> …</p>`;
   const metaRes = await fetchRemoteMeta(path, session.token);
+  if (seq !== editSeq) return; // 已被新的点击/取消/退出取代，丢弃过期结果
   if (!metaRes.ok) {
     // 网络层失败与凭据/权限失败分开提示，避免误导排查方向
     const guide = metaRes.network
@@ -458,6 +467,7 @@ function onCancel(): void {
   if (editing.draft.dirty && !window.confirm("有未保存的修改，确认放弃并离开？")) {
     return;
   }
+  editSeq++; // 使在途的编辑加载请求失效
   editing = null;
   hooks?.reopenChapter();
 }
