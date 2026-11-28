@@ -15,6 +15,7 @@ import {
   saveAPIBase,
   saveSession,
   verifyToken,
+  warmEdgeProxy,
 } from "./auth";
 import { fetchRemoteMeta, saveFile } from "./save";
 
@@ -57,6 +58,8 @@ function escapeHtml(text: string): string {
 export async function initEditor(h: EditorHooks): Promise<void> {
   hooks = h;
   bindGuards();
+  // 预热自有 EdgeOne 反代的网关 Cookie（失败静默，回退链兜底）
+  await warmEdgeProxy();
   await restoreSession(); // 复核（FR-010）：失败静默降级访客态
   renderLoginEntry();
 }

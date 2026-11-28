@@ -58,6 +58,46 @@ export function apiUrl(path: string): string {
 /* ---------------- 多端点回退链（2026-11-28：应对 api.github.com 直连阻断） ---------------- */
 
 /**
+ * 自有 EdgeOne 反代（部署在用户自己腾讯云账号下的 Makers 项目，
+ * 函数源码：deploy-edgeone/functions/[[path]].js）。
+ * EdgeOne 平台级网关要求首次访问携带 eo_token/eo_time 换取浏览器
+ * Cookie，之后同域请求（含 CORS 预检 OPTIONS）凭 Cookie 放行。
+ * 因此：
+ * - 所有发往该端点的 fetch 必须带 credentials: "include"（跨域携带 Cookie）；
+ * - initEditor 启动时调用 warmEdgeProxy() 预热换取 Cookie；
+ * - 本函数不对请求做日志/缓存，凭据只经过用户自己的腾讯云边界。
+ */
+const EDGE_PROXY = {
+  base: "https://gh-api-proxy-a4kuaxhv.edgeone.cool",
+  authQuery: "eo_token=86875e74bce4f5dc20c378c4773d48c4&eo_time=1795839353",
+};
+
+/** 拼接 EdgeOne 反代 URL：路径里带 query（如 ?ref=master）时用 & 追加网关参数 */
+function edgeProxyUrl(path: string): string {
+  const sep = path.includes("?") ? "&" : "?";
+  return `${EDGE_PROXY.base}${path}${sep}${EDGE_PROXY.authQuery}`;
+}
+
+/**
+ * 预热 EdgeOne 网关：携带 eo_token 访问一次，使浏览器拿到放行 Cookie。
+ * 用 no-cors 模式：网关 302 重定向链的中间响应不一定带 CORS 头，
+ * cors 模式会在重定向时失败；no-cors 只求 Cookie 落地，不读响应。
+ * 每次页面加载调用一次；失败静默（回退链会自动走其他端点）。
+ */
+export async function warmEdgeProxy(): Promise<boolean> {
+  try {
+    await fetch(edgeProxyUrl("/"), {
+      mode: "no-cors",
+      credentials: "include",
+      signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 公共只读 CORS 代理回退（仅用于公开仓库的无凭据 GET）。
  * 请求经这些代理时绝不携带 Authorization 头，token 不经过第三方。
  * 候选次序（2026-11-28 实测）：
@@ -70,10 +110,11 @@ const PUBLIC_READ_PROXIES: ((url: string) => string)[] = [
   url => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
 ];
 
-export type EndpointKind = "custom" | "official" | "public-proxy";
+export type EndpointKind = "custom" | "edge-proxy" | "official" | "public-proxy";
 
 const ENDPOINT_LABELS: Record<EndpointKind, string> = {
   custom: "自定义反代",
+  "edge-proxy": "自有 EdgeOne 反代",
   official: "官方 api.github.com",
   "public-proxy": "公共只读代理",
 };
@@ -88,6 +129,7 @@ interface EndpointPlan {
 /**
  * 生成候选端点链（按优先级）：
  * - 自定义反代（若已配置）
+ * - 自有 EdgeOne 反代（国内可达，读/写/预检均支持）
  * - 官方直连
  * - 公共只读代理（仅 allowPublicProxy 时，如公开仓库的 GET 读取）
  */
@@ -101,6 +143,7 @@ export function buildEndpoints(
   if (custom !== DEFAULT_API_BASE) {
     plans.push({ url: `${custom}${path}`, kind: "custom", withAuth: true });
   }
+  plans.push({ url: edgeProxyUrl(path), kind: "edge-proxy", withAuth: true });
   plans.push({ url: official, kind: "official", withAuth: true });
   if (allowPublicProxy) {
     for (const wrap of PUBLIC_READ_PROXIES) {
@@ -131,13 +174,17 @@ export async function fetchFromEndpoints(
 ): Promise<{ res: Response; kind: EndpointKind }> {
   let lastErr: unknown;
   for (const plan of buildEndpoints(path, allowPublicProxy)) {
-    // 公共只读代理不携带任何自定义头（避免凭据泄漏 + 免预检请求）
+    // 公共只读代理不携带任何自定义头（避免凭据泄漏 + 免预检请求）；
+    // EdgeOne 反代跨域携带网关 Cookie，必须 credentials: "include"
     const headers = plan.withAuth ? init.headers : undefined;
+    const credentials: RequestCredentials =
+      plan.kind === "edge-proxy" ? "include" : "same-origin";
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const res = await fetch(plan.url, {
           ...init,
           headers,
+          credentials,
           signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
         });
         if (plan.kind === "public-proxy" && !res.ok && res.status !== 404) {
@@ -164,6 +211,8 @@ function probeLabel(plan: EndpointPlan): string {
 async function probeOne(plan: EndpointPlan, suffix: string): Promise<string> {
   try {
     const res = await fetch(plan.url, {
+      // EdgeOne 反代需跨域携带网关 Cookie 才能被平台网关放行
+      credentials: plan.kind === "edge-proxy" ? "include" : "same-origin",
       signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
     });
     return `${probeLabel(plan)}：${res.ok ? "✓ 可达" : `✗ HTTP ${res.status}`}${suffix}`;
@@ -174,12 +223,13 @@ async function probeOne(plan: EndpointPlan, suffix: string): Promise<string> {
 
 /**
  * 连通性自检（登录对话框「测试网络」按钮）：
- * - 匿名 GET /zen 逐端点探测（不携带凭据，公共代理也可安全测试）；
- * - 若输入了凭据，再对携带凭据的端点（自定义反代/官方）测 GET /user，
- *   同时验证凭据本身（token 绝不发往公共代理）。
+ * - 先预热 EdgeOne 网关 Cookie，再逐端点 GET /zen 匿名探测可达性；
+ * - 若输入了凭据，再对携带凭据的端点（自定义反代/官方/EdgeOne）测
+ *   GET /user，同时验证凭据本身（token 绝不发往公共代理）。
  */
 export async function probeEndpoints(token: string): Promise<string[]> {
   const lines: string[] = [];
+  await warmEdgeProxy();
   for (const plan of buildEndpoints("/zen", true)) {
     lines.push(await probeOne(plan, "（匿名连通性）"));
   }
@@ -188,6 +238,7 @@ export async function probeEndpoints(token: string): Promise<string[]> {
       try {
         const res = await fetch(plan.url, {
           headers: authHeaders(token),
+          credentials: plan.kind === "edge-proxy" ? "include" : "same-origin",
           signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
         });
         lines.push(
@@ -212,7 +263,7 @@ export function authHeaders(token: string): HeadersInit {
 
 export type VerifyResult =
   | { ok: true; login: string }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; network?: boolean };
 
 /** 身份校验：GET /user → login 与配置 owner 比对（FR-003） */
 export async function verifyToken(token: string): Promise<VerifyResult> {
@@ -224,6 +275,7 @@ export async function verifyToken(token: string): Promise<VerifyResult> {
   } catch {
     return {
       ok: false,
+      network: true,
       reason:
         "网络异常，身份校验失败：凭据校验必须直达 api.github.com 或自建反代，可在登录对话框「API 地址」填入自建反代地址",
     };
@@ -295,13 +347,15 @@ export function clearSession(): void {
 
 /**
  * 会话恢复：页面加载时轻量复核（FR-010）。
- * 复核失败（凭据失效/账号不符/伪造数据）静默清除，降级为访客态。
+ * 凭据失效/账号不符/伪造数据 → 清除会话降级为访客态；
+ * 纯网络失败 → 保留本地会话（瞬时抖动不应强制重新登录，
+ * 后续请求会真实报错；凭据真失效时保存流程会再校验并处理）。
  */
 export async function restoreSession(): Promise<OwnerSession | null> {
   const session = getSession();
   if (!session) return null;
   const result = await verifyToken(session.token);
-  if (result.ok) return session;
+  if (result.ok || result.network) return session;
   clearSession();
   return null;
 }

@@ -7,3 +7,5 @@ site-src/.astro/
 .playwright-cli/
 home.yaml
 reader-desktop.png
+deploy-edgeone/.edgeone/
+deploy-edgeone/.env
